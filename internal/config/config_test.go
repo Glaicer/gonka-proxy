@@ -69,9 +69,6 @@ model_routes:
 	if len(cfg.ModelRoutes) != 2 || cfg.ModelRoutes["glm-5.3-flash"].Providers[0] != "primary" {
 		t.Fatalf("model routes = %#v", cfg.ModelRoutes)
 	}
-	if len(cfg.ModelRouteOrder) != 2 || cfg.ModelRouteOrder[0] != "gonka" || cfg.ModelRouteOrder[1] != "glm-5.3-flash" {
-		t.Fatalf("model route order = %#v", cfg.ModelRouteOrder)
-	}
 }
 
 func TestLoadRejectsInvalidModelRoutes(t *testing.T) {
@@ -107,6 +104,37 @@ providers:
 model_routes:
   glm-5.3-flash:
     providers: [primary]
+`,
+			want: `model_routes["glm-5.3-flash"] lists Provider "primary", which has no model alias for it`,
+		},
+		{
+			name: "aliases without routes",
+			body: `reasoning_effort: max
+providers:
+  - name: legacy
+    base_url: https://legacy.example/v1
+    api_key: legacy-secret
+    model_alias: upstream
+    priority: 20
+  - name: primary
+    base_url: https://provider.example/v1
+    api_key: provider-secret
+    model_aliases: {glm-5.3-flash: upstream}
+    priority: 10
+`,
+			want: "providers[1].model_aliases requires model_routes",
+		},
+		{
+			name: "no provider serves the route",
+			body: `reasoning_effort: max
+providers:
+  - name: primary
+    base_url: https://provider.example/v1
+    api_key: provider-secret
+    model_aliases: {gonka: upstream}
+    priority: 10
+model_routes:
+  glm-5.3-flash: {}
 `,
 			want: `model_routes["glm-5.3-flash"] has no Providers with a model alias`,
 		},

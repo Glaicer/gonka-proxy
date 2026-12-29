@@ -57,7 +57,7 @@ Set `failover_on_404: true` to treat any provider HTTP 404 as a failover failure
 
 ### Multiple Virtual Models
 
-For new configurations, define Provider aliases by Virtual Model and declare the Model Route order explicitly:
+A single-model configuration needs only `model_alias`. To serve several Virtual Models, give each Provider a `model_aliases` map and declare a Model Route per Virtual Model:
 
 ```yaml
 providers:
@@ -84,7 +84,9 @@ model_routes:
     providers: [easy-gonka]
 ```
 
-The request's `model` selects a Model Route. A missing `model` selects `gonka`; an unknown model returns `404` when `model_routes` is configured. A legacy configuration containing only scalar `model_alias` values continues to route through `gonka` and retains the previous behavior.
+The request's `model` selects a Model Route. A missing `model` selects `gonka`; an unknown one returns `404`. A route tries its `providers` in the listed order, or all Providers that serve the model by `priority` when the list is omitted. Every listed Provider must have an alias for the route. Without `model_routes` the proxy ignores the requested `model`, and `model_aliases` is rejected.
+
+Cooldown applies to one model of one Provider: when a model fails, the Provider's other models stay available.
 
 Agents can discover the configured Virtual Models through the OpenAI-compatible endpoint:
 
@@ -92,11 +94,11 @@ Agents can discover the configured Virtual Models through the OpenAI-compatible 
 curl http://127.0.0.1:58081/v1/models
 ```
 
-It returns route IDs in configuration order with stable `model` metadata. Provider URLs, credentials, upstream aliases, and temporary Provider health are not exposed.
+It returns route IDs sorted by name with stable `model` metadata. Provider URLs, credentials, upstream aliases, and temporary Provider health are not exposed.
 
 #### Route fallbacks
 
-A route may point at another route to retry when all its providers fail (server error, cooldown, or blocked/paused key):
+A route may name another route whose Providers are tried after its own:
 
 ```yaml
 model_routes:
@@ -104,10 +106,10 @@ model_routes:
     providers: [gonka24]
   glm-5.3-flash:
     providers: [easy-gonka]
-    fallback: gonka   # if easy-gonka fails, retry on the gonka route
+    fallback: gonka   # if easy-gonka fails, try the gonka route
 ```
 
-Fallback chains are allowed (`fallback` → `fallback`), and cycles or unknown route references are rejected at startup with an actionable error.
+Fallback chains are allowed; cycles and unknown routes are rejected at startup. When the whole chain is unavailable, the proxy waits and retries from the requested route, as it does with a single model. A fallback may use another model on the same Provider.
 
 ## Reasoning effort
 

@@ -43,12 +43,9 @@ type Logger interface {
 
 // Server implements the public OpenAI-compatible HTTP endpoint.
 type Server struct {
-	providers        []*provider
-	routes           map[string][]*provider
-	fallbacks        map[string]string
-	modelOrder       []string
+	providers        []config.Provider
+	routes           map[string][]*target
 	legacyModelMode  bool
-	fallbackMode     bool
 	client           *http.Client
 	cooldownDuration time.Duration
 	recoveryWait     time.Duration
@@ -59,13 +56,16 @@ type Server struct {
 	failoverOn404    bool
 }
 
-type provider struct {
+// target is one upstream model of one Provider. Cooldown belongs to the target,
+// so a failing model does not take the Provider's other models out of routing.
+type target struct {
 	config.Provider
+	upstreamModel   string
 	chatURL         string
 	cooldownUntil   time.Time
 	cooldownVersion uint64
 
-	// reasoningEffort is the effective effort for this provider: the provider
+	// reasoningEffort is the effective effort for this target: the provider
 	// override, or the global value when unset. Nil strips the field.
 	reasoningEffort *config.ReasoningEffort
 }
@@ -91,24 +91,10 @@ func NewWithLogger(cfg config.Config, logger Logger) (*Server, error) {
 	// Normalize programmatic Config values (e.g. "MAX") to lower; Load already normalizes.
 	normalizedEffort := normalizeReasoningEffort(cfg.ReasoningEffort)
 
-	providers := make([]*provider, 0, len(cfg.Providers))
-	providersByName := make(map[string]*provider, len(cfg.Providers))
-	for _, configuredProvider := range cfg.Providers {
-		chatURL, err := chatCompletionsURL(configuredProvider.BaseURL)
-		if err != nil {
-			return nil, fmt.Errorf("Provider base URL: %w", err)
-		}
-		selected := &provider{
-			Provider:        configuredProvider,
-			chatURL:         chatURL,
-			reasoningEffort: resolveReasoningEffort(normalizedEffort, configuredProvider),
-		}
-		providers = append(providers, selected)
-		providersByName[selected.Name] = selected
+	routes, err := buildRoutes(cfg, normalizedEffort)
+	if err != nil {
+		return nil, err
 	}
-	sort.SliceStable(providers, func(i, j int) bool {
-		return providers[i].Priority > providers[j].Priority
-	})
 
 	transport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -117,51 +103,10 @@ func NewWithLogger(cfg config.Config, logger Logger) (*Server, error) {
 	transport = transport.Clone()
 	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
 
-	routes := make(map[string][]*provider)
-	fallbacks := make(map[string]string)
-	modelRoutes := cfg.ModelRoutes
-	if len(modelRoutes) == 0 {
-		modelRoutes = map[string]config.ModelRoute{"gonka": {}}
-	}
-	modelOrder := append([]string(nil), cfg.ModelRouteOrder...)
-	if len(modelOrder) == 0 {
-		for routeName := range modelRoutes {
-			modelOrder = append(modelOrder, routeName)
-		}
-		sort.Strings(modelOrder)
-	}
-	for routeName, modelRoute := range modelRoutes {
-		routeProviders := make([]*provider, 0, len(providers))
-		if len(modelRoute.Providers) == 0 {
-			for _, selected := range providers {
-				if _, ok := selected.ModelAliasFor(routeName); ok {
-					routeProviders = append(routeProviders, selected)
-				}
-			}
-		} else {
-			for _, providerName := range modelRoute.Providers {
-				selected := providersByName[providerName]
-				if selected == nil {
-					continue
-				}
-				if _, ok := selected.ModelAliasFor(routeName); ok {
-					routeProviders = append(routeProviders, selected)
-				}
-			}
-		}
-		routes[routeName] = routeProviders
-		if fallback := strings.TrimSpace(modelRoute.Fallback); fallback != "" {
-			fallbacks[routeName] = fallback
-		}
-	}
-
 	return &Server{
-		providers:        providers,
+		providers:        cfg.Providers,
 		routes:           routes,
-		fallbacks:        fallbacks,
-		modelOrder:       modelOrder,
 		legacyModelMode:  len(cfg.ModelRoutes) == 0,
-		fallbackMode:     len(cfg.ModelRoutes) > 0,
 		cooldownDuration: cfg.Cooldown,
 		recoveryWait:     cfg.RecoveryWait,
 		client: &http.Client{
@@ -171,6 +116,76 @@ func NewWithLogger(cfg config.Config, logger Logger) (*Server, error) {
 		logLevel:      logLevel,
 		failoverOn404: cfg.FailoverOn404,
 	}, nil
+}
+
+type targetKey struct {
+	provider        string
+	upstreamModel   string
+	reasoningEffort config.ReasoningEffort
+}
+
+// buildRoutes resolves every Virtual Model to its ordered targets. Fallback
+// routes are appended to the route that names them, so routing walks one list.
+func buildRoutes(cfg config.Config, globalEffort *config.ReasoningEffort) (map[string][]*target, error) {
+	byPriority := append([]config.Provider(nil), cfg.Providers...)
+	sort.SliceStable(byPriority, func(i, j int) bool {
+		return byPriority[i].Priority > byPriority[j].Priority
+	})
+	byName := make(map[string]config.Provider, len(cfg.Providers))
+	for _, configured := range cfg.Providers {
+		byName[configured.Name] = configured
+	}
+
+	modelRoutes := cfg.ModelRoutes
+	if len(modelRoutes) == 0 {
+		modelRoutes = map[string]config.ModelRoute{config.DefaultVirtualModel: {}}
+	}
+
+	shared := make(map[targetKey]*target)
+	routes := make(map[string][]*target, len(modelRoutes))
+	for routeName := range modelRoutes {
+		included := make(map[*target]struct{})
+		for model := routeName; model != ""; model = modelRoutes[model].Fallback {
+			providers := byPriority
+			if names := modelRoutes[model].Providers; len(names) > 0 {
+				providers = make([]config.Provider, 0, len(names))
+				for _, name := range names {
+					providers = append(providers, byName[name])
+				}
+			}
+			for _, configured := range providers {
+				upstreamModel, ok := configured.ModelAliasFor(model)
+				if !ok {
+					continue
+				}
+				effort := resolveReasoningEffort(globalEffort, configured)
+				key := targetKey{provider: configured.Name, upstreamModel: upstreamModel}
+				if effort != nil {
+					key.reasoningEffort = *effort
+				}
+				selected, exists := shared[key]
+				if !exists {
+					chatURL, err := chatCompletionsURL(configured.BaseURL)
+					if err != nil {
+						return nil, fmt.Errorf("Provider base URL: %w", err)
+					}
+					selected = &target{
+						Provider:        configured,
+						upstreamModel:   upstreamModel,
+						chatURL:         chatURL,
+						reasoningEffort: effort,
+					}
+					shared[key] = selected
+				}
+				if _, exists := included[selected]; exists {
+					continue
+				}
+				included[selected] = struct{}{}
+				routes[routeName] = append(routes[routeName], selected)
+			}
+		}
+	}
+	return routes, nil
 }
 
 // normalizeReasoningEffort normalizes an effort pointer so programmatic
@@ -200,7 +215,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == modelsPath {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeOpenAIError(w, "method not allowed", http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -279,204 +294,135 @@ type modelEntry struct {
 }
 
 func (s *Server) serveModels(w http.ResponseWriter) error {
-	response := modelListResponse{
-		Object: "list",
-		Data:   make([]modelEntry, 0, len(s.modelOrder)),
+	models := make([]string, 0, len(s.routes))
+	for model := range s.routes {
+		models = append(models, model)
 	}
-	for _, model := range s.modelOrder {
-		if _, exists := s.routes[model]; !exists {
-			continue
-		}
+	sort.Strings(models)
+	response := modelListResponse{Object: "list", Data: make([]modelEntry, 0, len(models))}
+	for _, model := range models {
 		response.Data = append(response.Data, modelEntry{
 			ID:      model,
 			Object:  "model",
-			Created: 0,
 			OwnedBy: "gonka-proxy",
 		})
 	}
 	return json.NewEncoder(w).Encode(response)
 }
 
-// routeFailure records why a route's providers all failed, so a fallback
-// route (or the caller, in fallback mode) can report a meaningful status.
-type routeFailure struct {
-	status   int
-	category string
-}
-
 func (s *Server) route(w http.ResponseWriter, r *http.Request, payload map[string]json.RawMessage) {
-	model, err := requestModel(payload)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	model := config.DefaultVirtualModel
+	if !s.legacyModelMode {
+		requested, err := requestModel(payload)
+		if err != nil {
+			writeOpenAIError(w, err.Error(), http.StatusBadRequest, "invalid_request_error", "invalid_model")
+			return
+		}
+		model = requested
 	}
-	routeName := model
-	if _, ok := s.routes[routeName]; !ok && s.legacyModelMode {
-		routeName = "gonka"
-	}
-	if _, ok := s.routes[routeName]; !ok {
-		http.Error(w, fmt.Sprintf("unknown model %q", model), http.StatusNotFound)
+	targets, ok := s.routes[model]
+	if !ok {
+		writeOpenAIError(w, fmt.Sprintf("unknown model %q", model), http.StatusNotFound, "invalid_request_error", "model_not_found")
 		return
 	}
 
-	visited := make(map[string]struct{}, len(s.routes))
 	for {
 		if r.Context().Err() != nil {
 			s.logCancellation("routing")
 			return
 		}
-		if _, exists := visited[routeName]; exists {
-			http.Error(w, "fallback route visited more than once", http.StatusBadGateway)
-			return
-		}
-		visited[routeName] = struct{}{}
 
-		routeProviders := s.routes[routeName]
-		if len(routeProviders) == 0 {
-			http.Error(w, "no Providers configured for model", http.StatusServiceUnavailable)
-			return
-		}
-		var lastFailure routeFailure
-
-		for {
+		for _, selected := range targets {
 			if r.Context().Err() != nil {
 				s.logCancellation("routing")
 				return
 			}
 
-			for _, selected := range routeProviders {
+			if !s.targetAvailable(selected, time.Now()) {
+				continue
+			}
+			s.logAt(config.LogLevelInfo, "provider selected - %s - priority=%d", s.redactProviderSecrets(selected.Name), selected.Priority)
+
+			upstreamBody, err := applyUpstreamOverrides(payload, selected.upstreamModel, selected.reasoningEffort)
+			if err != nil {
+				writeOpenAIError(w, fmt.Sprintf("could not encode upstream request: %v", err), http.StatusBadGateway, "server_error", "upstream_encode_error")
+				return
+			}
+
+			upstreamRequest, err := http.NewRequestWithContext(
+				r.Context(),
+				http.MethodPost,
+				selected.chatURL,
+				bytes.NewReader(upstreamBody),
+			)
+			if err != nil {
+				writeOpenAIError(w, "could not create upstream request", http.StatusBadGateway, "server_error", "upstream_request_error")
+				return
+			}
+			copyHeaders(upstreamRequest.Header, r.Header)
+			upstreamRequest.Header.Set("Authorization", "Bearer "+selected.APIKey)
+
+			upstreamResponse, err := s.client.Do(upstreamRequest)
+			if err != nil {
 				if r.Context().Err() != nil {
-					s.logCancellation("routing")
+					s.logCancellation("upstream")
 					return
 				}
-
-				if !s.providerAvailable(selected, time.Now()) {
-					continue
+				s.logProviderResponse(selected, 0, err.Error())
+				category := "network"
+				if isResponseHeaderTimeout(err) {
+					category = "response-header-timeout"
 				}
-				s.logAt(config.LogLevelInfo, "provider selected - %s - priority=%d", s.redactProviderSecrets(selected.Name), selected.Priority)
+				s.handleFailoverFailure(selected, category, 0)
+				continue
+			}
 
-				modelAlias, ok := selected.ModelAliasFor(routeName)
-				if !ok {
-					continue
-				}
-				upstreamBody, err := applyUpstreamOverrides(payload, modelAlias, selected.reasoningEffort)
-				if err != nil {
-					writeOpenAIError(w, fmt.Sprintf("could not encode upstream request: %v", err), http.StatusBadGateway, "server_error", "upstream_encode_error")
-					return
-				}
-
-				upstreamRequest, err := http.NewRequestWithContext(
-					r.Context(),
-					http.MethodPost,
-					selected.chatURL,
-					bytes.NewReader(upstreamBody),
-				)
-				if err != nil {
-					writeOpenAIError(w, "could not create upstream request", http.StatusBadGateway, "server_error", "upstream_request_error")
-					return
-				}
-				copyHeaders(upstreamRequest.Header, r.Header)
-				upstreamRequest.Header.Set("Authorization", "Bearer "+selected.APIKey)
-
-				upstreamResponse, err := s.client.Do(upstreamRequest)
-				if err != nil {
-					if r.Context().Err() != nil {
-						s.logCancellation("upstream")
-						return
-					}
-					s.logProviderResponse(selected, 0, err.Error())
-					category := "network"
-					if isResponseHeaderTimeout(err) {
-						category = "response-header-timeout"
-					}
-					lastFailure = routeFailure{status: http.StatusBadGateway, category: category}
-					s.handleFailoverFailure(selected, category, 0)
-					continue
-				}
-
-				if upstreamResponse.StatusCode != http.StatusOK {
-					if isFailoverStatus(upstreamResponse.StatusCode) || (s.failoverOn404 && upstreamResponse.StatusCode == http.StatusNotFound) {
-						var errorMessage string
-						if s.payloadLoggingEnabled() {
-							responseBody, readErr := readErrorBodyForLog(upstreamResponse.Body)
-							if readErr == nil && len(responseBody) > 0 {
-								errorMessage = errorMessageFromResponse(responseBody, upstreamResponse.StatusCode)
-							}
-						} else {
-							_ = upstreamResponse.Body.Close()
+			if upstreamResponse.StatusCode != http.StatusOK {
+				if isFailoverStatus(upstreamResponse.StatusCode) || (s.failoverOn404 && upstreamResponse.StatusCode == http.StatusNotFound) {
+					var errorMessage string
+					if s.payloadLoggingEnabled() {
+						responseBody, readErr := readErrorBodyForLog(upstreamResponse.Body)
+						if readErr == nil && len(responseBody) > 0 {
+							errorMessage = errorMessageFromResponse(responseBody, upstreamResponse.StatusCode)
 						}
+					} else {
 						_ = upstreamResponse.Body.Close()
-						s.logProviderResponse(selected, upstreamResponse.StatusCode, errorMessage)
-
-						category := "server-error"
-						switch upstreamResponse.StatusCode {
-						case http.StatusUnauthorized:
-							category = "unauthorized"
-						case http.StatusPaymentRequired:
-							category = "payment-required"
-						case http.StatusTooManyRequests:
-							category = "rate-limit"
-						case http.StatusNotFound:
-							category = "not-found"
-						}
-						lastFailure = routeFailure{status: upstreamResponse.StatusCode, category: category}
-						s.handleFailoverFailure(selected, category, upstreamResponse.StatusCode)
-						continue
 					}
-
-					responseBody, readErr := io.ReadAll(upstreamResponse.Body)
 					_ = upstreamResponse.Body.Close()
-					errorMessage := ""
-					if readErr != nil {
-						errorMessage = fmt.Sprintf("read upstream error response: %v", readErr)
-					} else if len(responseBody) > 0 {
-						errorMessage = errorMessageFromResponse(responseBody, upstreamResponse.StatusCode)
-					}
 					s.logProviderResponse(selected, upstreamResponse.StatusCode, errorMessage)
 
-					if isReasoningEffortUnsupportedError(upstreamResponse.StatusCode, errorMessage, responseBody) {
-						lastFailure = routeFailure{status: upstreamResponse.StatusCode, category: "reasoning-effort"}
-						s.handleFailoverFailure(selected, "reasoning-effort", upstreamResponse.StatusCode)
-						continue
+					category := "server-error"
+					switch upstreamResponse.StatusCode {
+					case http.StatusUnauthorized:
+						category = "unauthorized"
+					case http.StatusPaymentRequired:
+						category = "payment-required"
+					case http.StatusTooManyRequests:
+						category = "rate-limit"
+					case http.StatusNotFound:
+						category = "not-found"
 					}
-
-					if isDisabledKeyForbidden(upstreamResponse.StatusCode, responseBody) {
-						lastFailure = routeFailure{status: upstreamResponse.StatusCode, category: "auth-disabled"}
-						s.handleFailoverFailure(selected, "auth-disabled", upstreamResponse.StatusCode)
-						continue
-					}
-
-					copyHeaders(w.Header(), upstreamResponse.Header)
-					w.WriteHeader(upstreamResponse.StatusCode)
-					_, _ = w.Write(responseBody)
-					return
-				}
-
-				s.logProviderResponse(selected, upstreamResponse.StatusCode, "")
-
-				streaming := isStreamingResponse(upstreamResponse, payload)
-				defer upstreamResponse.Body.Close()
-				if streaming {
-					copyHeaders(w.Header(), upstreamResponse.Header)
-					w.WriteHeader(upstreamResponse.StatusCode)
-					s.forwardStreamingResponse(w, r, selected, upstreamResponse.StatusCode, upstreamResponse.Body)
-					return
+					s.handleFailoverFailure(selected, category, upstreamResponse.StatusCode)
+					continue
 				}
 
 				responseBody, readErr := io.ReadAll(upstreamResponse.Body)
+				_ = upstreamResponse.Body.Close()
+				errorMessage := ""
 				if readErr != nil {
-					if r.Context().Err() != nil {
-						s.logCancellation("upstream-body")
-						return
-					}
-					lastFailure = routeFailure{status: http.StatusBadGateway, category: "upstream-read"}
-					s.handleFailoverFailure(selected, "upstream-read", http.StatusBadGateway)
+					errorMessage = fmt.Sprintf("read upstream error response: %v", readErr)
+				} else if len(responseBody) > 0 {
+					errorMessage = errorMessageFromResponse(responseBody, upstreamResponse.StatusCode)
+				}
+				s.logProviderResponse(selected, upstreamResponse.StatusCode, errorMessage)
+
+				if isReasoningEffortUnsupportedError(upstreamResponse.StatusCode, errorMessage, responseBody) {
+					s.handleFailoverFailure(selected, "reasoning-effort", upstreamResponse.StatusCode)
 					continue
 				}
 
-				if isEmptyCompletion(responseBody) {
-					lastFailure = routeFailure{status: upstreamResponse.StatusCode, category: emptyCompletionCategory}
-					s.handleFailoverFailure(selected, emptyCompletionCategory, upstreamResponse.StatusCode)
+				if isDisabledKeyForbidden(upstreamResponse.StatusCode, responseBody) {
+					s.handleFailoverFailure(selected, "auth-disabled", upstreamResponse.StatusCode)
 					continue
 				}
 
@@ -486,36 +432,46 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, payload map[strin
 				return
 			}
 
-			if fallback, ok := s.fallbacks[routeName]; ok {
-				reason := lastFailure.category
-				if reason == "" {
-					reason = "providers-cooling-down"
+			s.logProviderResponse(selected, upstreamResponse.StatusCode, "")
+
+			streaming := isStreamingResponse(upstreamResponse, payload)
+			defer upstreamResponse.Body.Close()
+			if streaming {
+				copyHeaders(w.Header(), upstreamResponse.Header)
+				w.WriteHeader(upstreamResponse.StatusCode)
+				s.forwardStreamingResponse(w, r, selected, upstreamResponse.StatusCode, upstreamResponse.Body)
+				return
+			}
+
+			responseBody, readErr := io.ReadAll(upstreamResponse.Body)
+			if readErr != nil {
+				if r.Context().Err() != nil {
+					s.logCancellation("upstream-body")
+					return
 				}
-				s.logAt(config.LogLevelInfo, "route fallback - %s -> %s - %s", routeName, fallback, reason)
-				routeName = fallback
-				break
+				s.handleFailoverFailure(selected, "upstream-read", http.StatusBadGateway)
+				continue
 			}
-			if s.fallbackMode {
-				s.writeRouteFailure(w, lastFailure)
-				return
+
+			if isEmptyCompletion(responseBody) {
+				s.handleFailoverFailure(selected, emptyCompletionCategory, upstreamResponse.StatusCode)
+				continue
 			}
-			if !s.waitForRecovery(r.Context()) {
-				return
-			}
+
+			copyHeaders(w.Header(), upstreamResponse.Header)
+			w.WriteHeader(upstreamResponse.StatusCode)
+			_, _ = w.Write(responseBody)
+			return
+		}
+
+		if !s.waitForRecovery(r.Context(), targets) {
+			return
 		}
 	}
 }
 
-func (s *Server) writeRouteFailure(w http.ResponseWriter, failure routeFailure) {
-	if failure.status == 0 {
-		http.Error(w, "all Providers are unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	http.Error(w, fmt.Sprintf("all Providers failed: %s", failure.category), failure.status)
-}
-
-func (s *Server) waitForRecovery(ctx context.Context) bool {
-	cooldownVersions := s.snapshotCooldownVersions()
+func (s *Server) waitForRecovery(ctx context.Context, targets []*target) bool {
+	cooldownVersions := s.snapshotCooldownVersions(targets)
 	s.logAt(config.LogLevelInfo, "recovery wait - started - %s", s.recoveryWait)
 	timer := time.NewTimer(s.recoveryWait)
 	defer func() {
@@ -536,27 +492,27 @@ func (s *Server) waitForRecovery(ctx context.Context) bool {
 			s.logAt(config.LogLevelInfo, "recovery wait - canceled")
 			return false
 		}
-		cleared := s.clearCooldowns(cooldownVersions)
+		cleared := s.clearCooldowns(targets, cooldownVersions)
 		s.logAt(config.LogLevelInfo, "recovery wait - completed - cleared=%d", cleared)
 		return true
 	}
 }
 
-func (s *Server) snapshotCooldownVersions() map[*provider]uint64 {
+func (s *Server) snapshotCooldownVersions(targets []*target) map[*target]uint64 {
 	s.cooldownMu.Lock()
 	defer s.cooldownMu.Unlock()
 
-	versions := make(map[*provider]uint64, len(s.providers))
-	for _, selected := range s.providers {
+	versions := make(map[*target]uint64, len(targets))
+	for _, selected := range targets {
 		versions[selected] = selected.cooldownVersion
 	}
 	return versions
 }
 
-func (s *Server) clearCooldowns(versions map[*provider]uint64) int {
+func (s *Server) clearCooldowns(targets []*target, versions map[*target]uint64) int {
 	s.cooldownMu.Lock()
-	cleared := make([]*provider, 0, len(s.providers))
-	for _, selected := range s.providers {
+	cleared := make([]*target, 0, len(targets))
+	for _, selected := range targets {
 		if selected.cooldownVersion != versions[selected] {
 			continue
 		}
@@ -638,7 +594,7 @@ func isSSEDoneLine(line []byte) bool {
 		bytes.Equal(line, []byte("data: "+sseDoneMarker))
 }
 
-func (s *Server) forwardStreamingResponse(w http.ResponseWriter, r *http.Request, selected *provider, statusCode int, body io.Reader) {
+func (s *Server) forwardStreamingResponse(w http.ResponseWriter, r *http.Request, selected *target, statusCode int, body io.Reader) {
 	flusher, canFlush := w.(http.Flusher)
 	if canFlush {
 		flusher.Flush()
@@ -698,7 +654,7 @@ func (s *Server) forwardStreamingResponse(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func (s *Server) recordStreamAbort(selected *provider, statusCode int, sentBytes, chunks int64, acc *dataChunk, reason string) {
+func (s *Server) recordStreamAbort(selected *target, statusCode int, sentBytes, chunks int64, acc *dataChunk, reason string) {
 	providerName := s.redactProviderSecrets(selected.Name)
 	redactedReason := s.redactProviderSecrets(reason)
 	if s.payloadLoggingEnabled() {
@@ -753,13 +709,13 @@ func isStreamingResponse(response *http.Response, payload map[string]json.RawMes
 	return json.Unmarshal(streamValue, &requested) == nil && requested
 }
 
-func (s *Server) providerAvailable(selected *provider, now time.Time) bool {
+func (s *Server) targetAvailable(selected *target, now time.Time) bool {
 	s.cooldownMu.Lock()
 	defer s.cooldownMu.Unlock()
 	return !now.Before(selected.cooldownUntil)
 }
 
-func (s *Server) markCooldown(selected *provider) {
+func (s *Server) markCooldown(selected *target) {
 	cooldownUntil := time.Now().Add(s.cooldownDuration)
 	s.cooldownMu.Lock()
 	s.cooldownVersion = s.cooldownVersion + 1
@@ -771,7 +727,7 @@ func (s *Server) markCooldown(selected *provider) {
 	s.logAt(config.LogLevelInfo, "%s - cooldown - %s", s.redactProviderSecrets(selected.Name), s.cooldownDuration)
 }
 
-func (s *Server) handleFailoverFailure(selected *provider, category string, statusCode int) {
+func (s *Server) handleFailoverFailure(selected *target, category string, statusCode int) {
 	if statusCode > 0 {
 		s.logAt(config.LogLevelWarn, "%s - failover - %s - %d", s.redactProviderSecrets(selected.Name), category, statusCode)
 	} else {
@@ -796,7 +752,7 @@ func (s *Server) payloadLoggingEnabled() bool {
 	return s.logLevel == config.LogLevelInfo
 }
 
-func (s *Server) logProviderResponse(selected *provider, statusCode int, errorMessage string) {
+func (s *Server) logProviderResponse(selected *target, statusCode int, errorMessage string) {
 	if statusCode == http.StatusOK && errorMessage == "" {
 		// Successful response status is mandatory operational output at every log level.
 		s.logger.Printf("%s status=%d", s.redactProviderSecrets(selected.Name), statusCode)
@@ -1092,7 +1048,7 @@ func decodeRequestBody(body []byte) (map[string]json.RawMessage, error) {
 func requestModel(payload map[string]json.RawMessage) (string, error) {
 	rawModel, ok := payload["model"]
 	if !ok {
-		return "gonka", nil
+		return config.DefaultVirtualModel, nil
 	}
 	var model string
 	if err := json.Unmarshal(rawModel, &model); err != nil || strings.TrimSpace(model) == "" {

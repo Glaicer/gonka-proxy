@@ -53,13 +53,11 @@ providers:
 
 # Optional multi-model routing. When present, model_routes is authoritative.
 # Each Provider may map a Virtual Model to its upstream Model Alias. A route's
-# provider list is ordered explicitly; omit it to use global priority order.
-# Providers without an alias for a route are skipped.
+# provider list is ordered explicitly, and every listed Provider needs an alias
+# for that route; omit the list to use global priority order.
 #
-# A route may declare `fallback: <other-route>`: when every provider on the
-# route fails (server error, cooldown, blocked key), the request retries on
-# the fallback route. Fallbacks are validated for unknown references and
-# cycles; chains (route -> fallback -> fallback) are allowed.
+# A route may declare `fallback: <other-route>`: that route's Providers are
+# tried after its own. Chains are allowed; cycles are rejected.
 #
 # providers:
 #   - name: primary
@@ -69,11 +67,17 @@ providers:
 #       gonka: deepseek-v4-flash-0731
 #       deepseek-v4-flash-0731: deepseek-v4-flash-0731
 #     priority: 100
+#   - name: secondary
+#     base_url: https://backup.example/v1
+#     api_key: replace-with-provider-key
+#     model_aliases:
+#       glm-5.3-flash: glm-5.3-flash
+#     priority: 50
 # model_routes:
 #   gonka:
 #     providers: [primary]
 #   deepseek-v4-flash-0731:
 #     providers: [primary]
-#   fallback-model:
+#   glm-5.3-flash:
 #     providers: [secondary]
 #     fallback: gonka

@@ -19,6 +19,10 @@ const (
 	DefaultRecoveryWait          = 30 * time.Second
 	DefaultResponseHeaderTimeout = 30 * time.Second
 	DefaultLogLevel              = "WARN"
+
+	// DefaultVirtualModel is served by scalar model_alias values and by requests
+	// that name no model.
+	DefaultVirtualModel = "gonka"
 )
 
 // LogLevel is a configurable minimum severity threshold. Lines at or above
@@ -110,13 +114,12 @@ type Config struct {
 	FailoverOn404         bool
 	Providers             []Provider
 	ModelRoutes           map[string]ModelRoute
-	ModelRouteOrder       []string
 }
 
 // ModelRoute maps a Virtual Model to an optional ordered list of Provider
 // names. An empty Providers list means use the global Provider priority order.
-// Fallback names another model route to try when every Provider on this route
-// fails (or is in cooldown).
+// Fallback names another model route whose Providers are tried after this
+// route's own.
 type ModelRoute struct {
 	Providers []string
 	Fallback  string
@@ -183,7 +186,6 @@ func Load(path string) (Config, error) {
 	if err := yaml.Unmarshal(data, &rawMap); err != nil {
 		return Config{}, fmt.Errorf("decode config %q: %w", path, err)
 	}
-	modelRouteOrder := parseModelRouteOrder(data)
 	node, ok := rawMap["reasoning_effort"]
 	if !ok {
 		return Config{}, fmt.Errorf("reasoning_effort is required")
@@ -227,7 +229,6 @@ func Load(path string) (Config, error) {
 		FailoverOn404:         raw.FailoverOn404,
 		Providers:             make([]Provider, 0, len(raw.Providers)),
 		ModelRoutes:           make(map[string]ModelRoute, len(raw.ModelRoutes)),
-		ModelRouteOrder:       modelRouteOrder,
 	}
 	if cfg.ListenAddress == "" {
 		cfg.ListenAddress = DefaultListenAddress
@@ -269,35 +270,6 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-func parseModelRouteOrder(data []byte) []string {
-	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) == 0 {
-		return nil
-	}
-	root := document.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return nil
-	}
-	for index := 0; index+1 < len(root.Content); index += 2 {
-		if root.Content[index].Value != "model_routes" {
-			continue
-		}
-		routes := root.Content[index+1]
-		if routes.Kind != yaml.MappingNode {
-			return nil
-		}
-		order := make([]string, 0, len(routes.Content)/2)
-		for routeIndex := 0; routeIndex+1 < len(routes.Content); routeIndex += 2 {
-			name := strings.TrimSpace(routes.Content[routeIndex].Value)
-			if name != "" {
-				order = append(order, name)
-			}
-		}
-		return order
-	}
-	return nil
-}
-
 // Validate ensures a Config can be used to start the proxy.
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddress) == "" {
@@ -314,9 +286,6 @@ func (c Config) Validate() error {
 	}
 	if len(c.Providers) == 0 {
 		return fmt.Errorf("providers must contain at least one Provider")
-	}
-	if err := c.validateModelRoutes(); err != nil {
-		return err
 	}
 	if c.ReasoningEffort != nil && !c.ReasoningEffort.IsValid() {
 		return fmt.Errorf(reasoningEffortErrorMsg)
@@ -368,7 +337,7 @@ func (c Config) Validate() error {
 		}
 		seen[definitionKey] = struct{}{}
 	}
-	return nil
+	return c.validateModelRoutes()
 }
 
 type providerIdentity struct {
@@ -381,52 +350,27 @@ type providerIdentity struct {
 
 func (c Config) validateModelRoutes() error {
 	if len(c.ModelRoutes) == 0 {
-		if len(c.ModelRouteOrder) > 0 {
-			return fmt.Errorf("model_route_order must be empty when model_routes is empty")
-		}
-		for _, provider := range c.Providers {
-			if strings.TrimSpace(provider.ModelAlias) != "" {
-				return nil
+		for index, provider := range c.Providers {
+			if len(provider.ModelAliases) > 0 {
+				return fmt.Errorf("providers[%d].model_aliases requires model_routes", index)
 			}
 		}
-		return fmt.Errorf("model_routes must contain at least one route when providers use model_aliases")
+		return nil
 	}
 
 	providersByName := make(map[string]Provider, len(c.Providers))
 	for _, provider := range c.Providers {
-		providersByName[strings.TrimSpace(provider.Name)] = provider
+		providersByName[provider.Name] = provider
 	}
-
-	if len(c.ModelRouteOrder) != len(c.ModelRoutes) {
-		return fmt.Errorf("model_route_order must list every model route exactly once")
-	}
-	orderedRoutes := make(map[string]struct{}, len(c.ModelRouteOrder))
-	for index, rawRouteName := range c.ModelRouteOrder {
-		routeName := strings.TrimSpace(rawRouteName)
-		if routeName == "" {
-			return fmt.Errorf("model_route_order[%d] must not be empty", index)
-		}
-		if _, exists := c.ModelRoutes[routeName]; !exists {
-			return fmt.Errorf("model_route_order[%d] references unknown model route %q", index, routeName)
-		}
-		if _, exists := orderedRoutes[routeName]; exists {
-			return fmt.Errorf("model_route_order contains duplicate model route %q", routeName)
-		}
-		orderedRoutes[routeName] = struct{}{}
-	}
-
-	for rawRouteName, route := range c.ModelRoutes {
-		routeName := strings.TrimSpace(rawRouteName)
+	for routeName, route := range c.ModelRoutes {
 		if routeName == "" {
 			return fmt.Errorf("model_routes contains an empty route name")
 		}
+		if len(route.Providers) == 0 && !c.servesModel(routeName) {
+			return fmt.Errorf("model_routes[%q] has no Providers with a model alias", routeName)
+		}
 		seen := make(map[string]struct{}, len(route.Providers))
-		usable := 0
-		for index, providerName := range route.Providers {
-			providerName = strings.TrimSpace(providerName)
-			if providerName == "" {
-				return fmt.Errorf("model_routes[%q].providers[%d] must not be empty", routeName, index)
-			}
+		for _, providerName := range route.Providers {
 			if _, exists := seen[providerName]; exists {
 				return fmt.Errorf("model_routes[%q].providers contains duplicate Provider %q", routeName, providerName)
 			}
@@ -435,69 +379,30 @@ func (c Config) validateModelRoutes() error {
 			if !exists {
 				return fmt.Errorf("model_routes[%q] references unknown Provider %q", routeName, providerName)
 			}
-			if _, ok := provider.ModelAliasFor(routeName); ok {
-				usable++
+			if _, ok := provider.ModelAliasFor(routeName); !ok {
+				return fmt.Errorf("model_routes[%q] lists Provider %q, which has no model alias for it", routeName, providerName)
 			}
 		}
-		if len(route.Providers) > 0 && usable == 0 {
-			return fmt.Errorf("model_routes[%q] has no Providers with a model alias", routeName)
+		if _, exists := c.ModelRoutes[route.Fallback]; route.Fallback != "" && !exists {
+			return fmt.Errorf("model_routes[%q].fallback references unknown model route %q", routeName, route.Fallback)
 		}
-		if len(route.Providers) == 0 {
-			for _, provider := range c.Providers {
-				if _, ok := provider.ModelAliasFor(routeName); ok {
-					usable++
-				}
-			}
-			if usable == 0 {
-				return fmt.Errorf("model_routes[%q] has no Providers with a model alias", routeName)
+		hops := 0
+		for next := route.Fallback; next != ""; next = c.ModelRoutes[next].Fallback {
+			if hops++; hops >= len(c.ModelRoutes) {
+				return fmt.Errorf("model_routes fallback cycle detected from %q", routeName)
 			}
 		}
-		if fallback := strings.TrimSpace(route.Fallback); fallback != "" {
-			if _, exists := c.ModelRoutes[fallback]; !exists {
-				return fmt.Errorf("model_routes[%q].fallback references unknown model route %q", routeName, fallback)
-			}
-			if fallback == routeName {
-				return fmt.Errorf("model_routes[%q].fallback cannot reference itself", routeName)
-			}
-		}
-	}
-	if err := validateFallbackCycles(c.ModelRoutes); err != nil {
-		return err
 	}
 	return nil
 }
 
-func validateFallbackCycles(routes map[string]ModelRoute) error {
-	const (
-		unvisited = 0
-		visiting  = 1
-		visited   = 2
-	)
-	states := make(map[string]int, len(routes))
-	var visit func(string) error
-	visit = func(routeName string) error {
-		switch states[routeName] {
-		case visiting:
-			return fmt.Errorf("model_routes fallback cycle detected at %q", routeName)
-		case visited:
-			return nil
-		}
-		states[routeName] = visiting
-		route := routes[routeName]
-		if fallback := strings.TrimSpace(route.Fallback); fallback != "" {
-			if err := visit(fallback); err != nil {
-				return err
-			}
-		}
-		states[routeName] = visited
-		return nil
-	}
-	for routeName := range routes {
-		if err := visit(routeName); err != nil {
-			return err
+func (c Config) servesModel(model string) bool {
+	for _, provider := range c.Providers {
+		if _, ok := provider.ModelAliasFor(model); ok {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 // ModelAliasFor resolves the upstream alias for a Virtual Model. A configured
@@ -507,7 +412,7 @@ func (p Provider) ModelAliasFor(model string) (string, bool) {
 		alias, ok := p.ModelAliases[model]
 		return strings.TrimSpace(alias), ok && strings.TrimSpace(alias) != ""
 	}
-	if model == "gonka" && strings.TrimSpace(p.ModelAlias) != "" {
+	if model == DefaultVirtualModel && strings.TrimSpace(p.ModelAlias) != "" {
 		return strings.TrimSpace(p.ModelAlias), true
 	}
 	return "", false

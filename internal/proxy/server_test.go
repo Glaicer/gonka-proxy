@@ -515,7 +515,6 @@ func TestChatCompletionsUsesVirtualModelRouteOrderAndAlias(t *testing.T) {
 		ModelRoutes: map[string]config.ModelRoute{
 			"glm-5.3-flash": {Providers: []string{"second", "first"}},
 		},
-		ModelRouteOrder: []string{"glm-5.3-flash"},
 	})
 	if err != nil {
 		t.Fatalf("create proxy: %v", err)
@@ -579,7 +578,6 @@ func TestChatCompletionsUsesFallbackRoute(t *testing.T) {
 			"route-a": {Providers: []string{"primary"}, Fallback: "route-b"},
 			"route-b": {Providers: []string{"fallback"}},
 		},
-		ModelRouteOrder: []string{"route-a", "route-b"},
 	})
 	if err != nil {
 		t.Fatalf("create proxy: %v", err)
@@ -604,55 +602,177 @@ func TestChatCompletionsUsesFallbackRoute(t *testing.T) {
 	}
 }
 
-func TestChatCompletionsReturnsFinalFailureAfterFallbackChain(t *testing.T) {
-	firstProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer firstProvider.Close()
-	secondProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer secondProvider.Close()
-
-	reasoningMax := config.ReasoningEffortMax
+func newRoutedServer(t *testing.T, recoveryWait time.Duration, providers []config.Provider, routes map[string]config.ModelRoute) *httptest.Server {
+	t.Helper()
+	effort := config.ReasoningEffortMax
 	handler, err := proxy.New(config.Config{
 		ListenAddress:         "127.0.0.1:8080",
 		Cooldown:              time.Minute,
-		RecoveryWait:          time.Second,
+		RecoveryWait:          recoveryWait,
 		ResponseHeaderTimeout: time.Second,
-		ReasoningEffort:       &reasoningMax,
-		Providers: []config.Provider{
-			{Name: "primary", BaseURL: firstProvider.URL + "/v1", APIKey: "primary-secret", ModelAliases: map[string]string{"route-a": "model-a"}, Priority: 2},
-			{Name: "fallback", BaseURL: secondProvider.URL + "/v1", APIKey: "fallback-secret", ModelAliases: map[string]string{"route-b": "model-b"}, Priority: 1},
-		},
-		ModelRoutes: map[string]config.ModelRoute{
-			"route-a": {Providers: []string{"primary"}, Fallback: "route-b"},
-			"route-b": {Providers: []string{"fallback"}},
-		},
-		ModelRouteOrder: []string{"route-a", "route-b"},
+		ReasoningEffort:       &effort,
+		Providers:             providers,
+		ModelRoutes:           routes,
 	})
 	if err != nil {
 		t.Fatalf("create proxy: %v", err)
 	}
 	server := httptest.NewServer(handler)
-	defer server.Close()
+	t.Cleanup(server.Close)
+	return server
+}
 
-	response, err := http.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"route-a","messages":[]}`))
+// newModelProvider answers with the requested upstream model name, or with the
+// next queued failure for that model.
+func newModelProvider(t *testing.T, failures map[string][]func(http.ResponseWriter)) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode upstream request: %v", err)
+		}
+		mu.Lock()
+		queued := failures[payload.Model]
+		if len(queued) > 0 {
+			failures[payload.Model] = queued[1:]
+		}
+		mu.Unlock()
+		if len(queued) > 0 {
+			queued[0](w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, payload.Model)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func failWith(statusCode int, body string) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func postChat(t *testing.T, server *httptest.Server, body string) (int, string) {
+	t.Helper()
+	client := &http.Client{Timeout: 3 * time.Second}
+	response, err := client.Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("proxy request: %v", err)
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
+	responseBody, err := io.ReadAll(response.Body)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read response: %v", err)
 	}
-	if response.StatusCode != http.StatusBadGateway {
-		t.Fatalf("response status = %d, want 502 (final failure after fallback chain)", response.StatusCode)
-	}
-	_ = body
+	return response.StatusCode, string(responseBody)
 }
 
-func TestModelsListsConfiguredRoutesInDeclarationOrder(t *testing.T) {
+func TestRoutedModelFailsOverInRouteOrder(t *testing.T) {
+	first := newModelProvider(t, map[string][]func(http.ResponseWriter){"glm-first": {failWith(http.StatusBadGateway, "")}})
+	second := newModelProvider(t, nil)
+	server := newRoutedServer(t, time.Minute, []config.Provider{
+		{Name: "second", BaseURL: second.URL + "/v1", APIKey: "b", ModelAliases: map[string]string{"glm": "glm-second"}, Priority: 100},
+		{Name: "first", BaseURL: first.URL + "/v1", APIKey: "a", ModelAliases: map[string]string{"glm": "glm-first"}, Priority: 10},
+	}, map[string]config.ModelRoute{"glm": {Providers: []string{"first", "second"}}})
+
+	if status, body := postChat(t, server, `{"model":"glm"}`); status != http.StatusOK || body != "glm-second" {
+		t.Fatalf("response = (%d, %s), want second Provider success", status, body)
+	}
+}
+
+func TestRoutedModelWaitsForRecovery(t *testing.T) {
+	emptyCompletion := `{"object":"chat.completion","choices":[]}`
+	for _, testCase := range []struct {
+		name     string
+		fallback string
+		failures map[string][]func(http.ResponseWriter)
+	}{
+		{name: "no_fallback", failures: map[string][]func(http.ResponseWriter){
+			"up-a": {failWith(http.StatusTooManyRequests, "")},
+		}},
+		{name: "exhausted_fallback", fallback: "b", failures: map[string][]func(http.ResponseWriter){
+			"up-a": {failWith(http.StatusOK, emptyCompletion)},
+			"up-b": {failWith(http.StatusOK, emptyCompletion)},
+		}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			upstream := newModelProvider(t, testCase.failures)
+			server := newRoutedServer(t, 50*time.Millisecond, []config.Provider{
+				{Name: "primary", BaseURL: upstream.URL + "/v1", APIKey: "a", ModelAliases: map[string]string{"a": "up-a", "b": "up-b"}},
+			}, map[string]config.ModelRoute{"a": {Fallback: testCase.fallback}, "b": {}})
+
+			if status, body := postChat(t, server, `{"model":"a"}`); status != http.StatusOK || body != "up-a" {
+				t.Fatalf("response = (%d, %s), want recovery on the requested route", status, body)
+			}
+		})
+	}
+}
+
+func TestCooldownAppliesToOneModelOfAProvider(t *testing.T) {
+	broken := []func(http.ResponseWriter){failWith(http.StatusInternalServerError, ""), failWith(http.StatusInternalServerError, "")}
+	upstream := newModelProvider(t, map[string][]func(http.ResponseWriter){"up-bad": broken})
+	server := newRoutedServer(t, time.Minute, []config.Provider{
+		{Name: "primary", BaseURL: upstream.URL + "/v1", APIKey: "a", ModelAliases: map[string]string{"bad": "up-bad", "good": "up-good"}},
+	}, map[string]config.ModelRoute{"bad": {Fallback: "good"}, "good": {}})
+
+	for _, model := range []string{"bad", "good", "bad"} {
+		if status, body := postChat(t, server, `{"model":"`+model+`"}`); status != http.StatusOK || body != "up-good" {
+			t.Fatalf("%s response = (%d, %s), want up-good", model, status, body)
+		}
+	}
+}
+
+func TestRoutedModelErrorsUseOpenAIEnvelope(t *testing.T) {
+	upstream := newModelProvider(t, nil)
+	server := newRoutedServer(t, time.Minute, []config.Provider{
+		{Name: "primary", BaseURL: upstream.URL + "/v1", APIKey: "a", ModelAliases: map[string]string{"glm": "up-glm"}},
+	}, map[string]config.ModelRoute{"glm": {}})
+
+	for _, testCase := range []struct {
+		body   string
+		status int
+		code   string
+	}{
+		{body: `{"model":"unknown"}`, status: http.StatusNotFound, code: "model_not_found"},
+		{body: `{"model":null}`, status: http.StatusBadRequest, code: "invalid_model"},
+		{body: `{"model":7}`, status: http.StatusBadRequest, code: "invalid_model"},
+	} {
+		status, body := postChat(t, server, testCase.body)
+		var envelope struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+			t.Fatalf("%s: response is not JSON: %s", testCase.body, body)
+		}
+		if status != testCase.status || envelope.Error.Code != testCase.code {
+			t.Errorf("%s: response = (%d, %s), want (%d, %s)", testCase.body, status, envelope.Error.Code, testCase.status, testCase.code)
+		}
+	}
+}
+
+func TestLegacyConfigAcceptsAnyModelValue(t *testing.T) {
+	upstream := newModelProvider(t, nil)
+	server := newRoutedServer(t, time.Minute, []config.Provider{
+		{Name: "primary", BaseURL: upstream.URL + "/v1", APIKey: "a", ModelAlias: "upstream-model"},
+	}, nil)
+
+	for _, body := range []string{`{}`, `{"model":null}`, `{"model":""}`, `{"model":7}`, `{"model":"anything"}`} {
+		if status, answer := postChat(t, server, body); status != http.StatusOK || answer != "upstream-model" {
+			t.Errorf("%s: response = (%d, %s), want upstream-model", body, status, answer)
+		}
+	}
+}
+
+func TestModelsListsConfiguredRoutesSortedByName(t *testing.T) {
 	reasoningMax := config.ReasoningEffortMax
 	handler, err := proxy.New(config.Config{
 		ListenAddress:         "127.0.0.1:8080",
@@ -669,7 +789,6 @@ func TestModelsListsConfiguredRoutesInDeclarationOrder(t *testing.T) {
 			"gonka":         {Providers: []string{"primary"}},
 			"glm-5.3-flash": {Providers: []string{"primary"}},
 		},
-		ModelRouteOrder: []string{"glm-5.3-flash", "gonka"},
 	})
 	if err != nil {
 		t.Fatalf("create proxy: %v", err)

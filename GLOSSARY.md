@@ -8,7 +8,11 @@ Gonka Proxy routes OpenAI-compatible inference requests across prioritized provi
 An OpenAI-compatible inference endpoint configured with a human-readable name, base URL, API key, model alias, and priority.
 
 **Virtual Model**:
-The model name sent by the client. It identifies the proxy configuration rather than an upstream model and is not forwarded to providers.
+The model name sent by the client. It selects a Model Route, or the whole provider list when no routes are configured, and is not forwarded to providers.
+
+**Model Route**:
+The ordered providers that serve one Virtual Model, followed by the providers of its fallback route, if any.
+_Avoid_: Chain, pool
 
 **Model Alias**:
 The provider-specific model name that replaces the Virtual Model in every upstream inference request.
@@ -23,15 +27,15 @@ An HTTP `4xx` response other than `401`, `402` or `429` that is returned to the 
 _Avoid_: Provider failure
 
 **Cooldown**:
-A configured period during which a provider that produced a Failover Failure is excluded from routing.
+A configured period during which the provider's model that produced a Failover Failure is excluded from routing. The provider's other models stay available.
 _Avoid_: Ban, disablement
 
 **Routing Pass**:
-One attempt to obtain a successful response by trying every available provider in descending priority order.
+One attempt to obtain a successful response by trying every available provider of the Model Route in order; without explicit routes, in descending priority order.
 _Avoid_: Retry
 
 **Recovery Wait**:
-A configured delay entered when no providers remain available. When it ends, all cooldowns are cleared and a new Routing Pass begins; this repeats until success or client cancellation.
+A configured delay entered when no providers of the Model Route remain available. When it ends, their cooldowns are cleared and a new Routing Pass begins; this repeats until success or client cancellation.
 _Avoid_: Retry limit, terminal failure
 
 **Reasoning Effort**:
