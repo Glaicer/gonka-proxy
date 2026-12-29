@@ -72,6 +72,8 @@ providers:
 #     api_key: replace-with-provider-key
 #     model_aliases:
 #       glm-5.3-flash: glm-5.3-flash
+#     model_reasoning_effort: # optional, wins over reasoning_effort
+#       glm-5.3-flash: medium
 #     priority: 50
 # model_routes:
 #   gonka:

@@ -65,8 +65,8 @@ type target struct {
 	cooldownUntil   time.Time
 	cooldownVersion uint64
 
-	// reasoningEffort is the effective effort for this target: the provider
-	// override, or the global value when unset. Nil strips the field.
+	// reasoningEffort is the effective effort for this target: the per-model
+	// value, the provider override, or the global value. Nil strips the field.
 	reasoningEffort *config.ReasoningEffort
 }
 
@@ -158,7 +158,7 @@ func buildRoutes(cfg config.Config, globalEffort *config.ReasoningEffort) (map[s
 				if !ok {
 					continue
 				}
-				effort := resolveReasoningEffort(globalEffort, configured)
+				effort := resolveReasoningEffort(globalEffort, configured, model)
 				key := targetKey{provider: configured.Name, upstreamModel: upstreamModel}
 				if effort != nil {
 					key.reasoningEffort = *effort
@@ -198,9 +198,13 @@ func normalizeReasoningEffort(effort *config.ReasoningEffort) *config.ReasoningE
 	return &n
 }
 
-// resolveReasoningEffort picks the effective effort for a provider: an
-// explicit strip wins, then the provider override, then the global value.
-func resolveReasoningEffort(global *config.ReasoningEffort, p config.Provider) *config.ReasoningEffort {
+// resolveReasoningEffort picks the effective effort for one Virtual Model on a
+// provider: the per-model entry wins, then an explicit provider strip, then the
+// provider override, then the global value.
+func resolveReasoningEffort(global *config.ReasoningEffort, p config.Provider, model string) *config.ReasoningEffort {
+	if effort, ok := p.ModelReasoningEffort[model]; ok {
+		return normalizeReasoningEffort(effort)
+	}
 	if p.StripReasoningEffort {
 		return nil
 	}

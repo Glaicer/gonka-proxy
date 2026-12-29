@@ -131,6 +131,21 @@ providers:
 - A value → overrides the global value for that provider.
 - `~` → removes `reasoning_effort` from requests to that provider.
 
+If one provider serves models with different rules, set the value per Virtual Model. It wins over the provider's own `reasoning_effort`, and models not listed keep it:
+
+```yaml
+providers:
+  - name: primary
+    # ...
+    model_aliases:
+      gonka: deepseek-v4-flash-0731
+      gemma: gemma-4-31b-it
+    model_reasoning_effort:
+      gemma: ~   # strip the field for this model only
+```
+
+A name without a model alias on that provider is rejected at startup.
+
 The same rules apply after failover: each provider always gets its own resolved setting.
 
 ### Provider support

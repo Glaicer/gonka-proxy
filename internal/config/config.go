@@ -103,6 +103,22 @@ func providerReasoningEffortError(index int) error {
 	return fmt.Errorf("providers[%d].%s", index, reasoningEffortErrorMsg)
 }
 
+func modelReasoningEffortError(index int, model string) error {
+	return fmt.Errorf("providers[%d].model_reasoning_effort[%q]: %s", index, model, reasoningEffortErrorMsg)
+}
+
+// parseReasoningEffortNode returns nil for an explicit null.
+func parseReasoningEffortNode(node yaml.Node) (*ReasoningEffort, error) {
+	switch node.Tag {
+	case "!!null":
+		return nil, nil
+	case "!!str":
+		return parseReasoningEffort(node.Value)
+	default:
+		return nil, fmt.Errorf(reasoningEffortErrorMsg)
+	}
+}
+
 // Config is the validated runtime configuration for the proxy.
 type Config struct {
 	ListenAddress         string
@@ -138,6 +154,9 @@ type Provider struct {
 
 	ReasoningEffort      *ReasoningEffort
 	StripReasoningEffort bool
+	// ModelReasoningEffort is keyed by Virtual Model and wins over the
+	// provider-level value; nil strips the field for that model.
+	ModelReasoningEffort map[string]*ReasoningEffort
 }
 
 type rawConfig struct {
@@ -165,7 +184,8 @@ type rawProvider struct {
 	Priority     *int              `yaml:"priority"`
 	// ReasoningEffort keeps the raw node to distinguish absent (inherit
 	// global, zero Node) from explicit null (strip for this provider).
-	ReasoningEffort yaml.Node `yaml:"reasoning_effort"`
+	ReasoningEffort      yaml.Node            `yaml:"reasoning_effort"`
+	ModelReasoningEffort map[string]yaml.Node `yaml:"model_reasoning_effort"`
 }
 
 type rawModelRoute struct {
@@ -321,6 +341,14 @@ func (c Config) Validate() error {
 		}
 		if provider.StripReasoningEffort && provider.ReasoningEffort != nil {
 			return fmt.Errorf("providers[%d].reasoning_effort must be either null or an effort value", index)
+		}
+		for model, effort := range provider.ModelReasoningEffort {
+			if _, ok := provider.ModelAliasFor(model); !ok {
+				return fmt.Errorf("providers[%d].model_reasoning_effort names %q, which has no model alias", index, model)
+			}
+			if effort != nil && !effort.IsValid() {
+				return modelReasoningEffortError(index, model)
+			}
 		}
 		if _, err := parseProviderBaseURL(index, provider.BaseURL); err != nil {
 			return err
@@ -483,18 +511,19 @@ func normalizeProvider(index int, raw rawProvider) (Provider, error) {
 	var effortOverride *ReasoningEffort
 	var stripEffort bool
 	if node := raw.ReasoningEffort; !node.IsZero() {
-		switch node.Tag {
-		case "!!null":
-			stripEffort = true
-		case "!!str":
-			override, err := parseReasoningEffort(node.Value)
-			if err != nil {
-				return Provider{}, providerReasoningEffortError(index)
-			}
-			effortOverride = override
-		default:
+		effortOverride, err = parseReasoningEffortNode(node)
+		if err != nil {
 			return Provider{}, providerReasoningEffortError(index)
 		}
+		stripEffort = effortOverride == nil
+	}
+	modelEfforts := make(map[string]*ReasoningEffort, len(raw.ModelReasoningEffort))
+	for model, node := range raw.ModelReasoningEffort {
+		effort, err := parseReasoningEffortNode(node)
+		if err != nil {
+			return Provider{}, modelReasoningEffortError(index, model)
+		}
+		modelEfforts[strings.TrimSpace(model)] = effort
 	}
 
 	provider := Provider{
@@ -507,6 +536,7 @@ func normalizeProvider(index int, raw rawProvider) (Provider, error) {
 
 		ReasoningEffort:      effortOverride,
 		StripReasoningEffort: stripEffort,
+		ModelReasoningEffort: modelEfforts,
 	}
 	return provider, nil
 }

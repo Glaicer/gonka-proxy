@@ -39,5 +39,5 @@ A configured delay entered when no providers of the Model Route remain available
 _Avoid_: Retry limit, terminal failure
 
 **Reasoning Effort**:
-An OpenAI-compatible request field (`reasoning_effort`) that hints how much reasoning the upstream model should do. The proxy enforces a globally configured value on every upstream request, overwriting any client-supplied value; when configured as `null` the field is stripped from the upstream payload. A provider may override the global value with its own effort, or strip the field entirely with an explicit null, for providers that reject the parameter.
+An OpenAI-compatible request field (`reasoning_effort`) that hints how much reasoning the upstream model should do. The proxy enforces a globally configured value on every upstream request, overwriting any client-supplied value; when configured as `null` the field is stripped from the upstream payload. A provider may override the global value with its own effort, or strip the field entirely with an explicit null, for providers that reject the parameter. A provider may also set or strip the effort for a single Virtual Model, which wins over its own value.
 _Avoid_: reasoning level, thinking budget

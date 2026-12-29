@@ -759,6 +759,32 @@ func TestRoutedModelErrorsUseOpenAIEnvelope(t *testing.T) {
 	}
 }
 
+func TestModelReasoningEffortOverridesProviderEffort(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			ReasoningEffort json.RawMessage `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode upstream request: %v", err)
+		}
+		_, _ = io.WriteString(w, "effort="+string(payload.ReasoningEffort))
+	}))
+	defer upstream.Close()
+	low, medium := config.ReasoningEffortLow, config.ReasoningEffortMedium
+	aliases := map[string]string{"inherits": "up", "overrides": "up", "strips": "up"}
+	server := newRoutedServer(t, time.Minute, []config.Provider{{
+		Name: "primary", BaseURL: upstream.URL + "/v1", APIKey: "a", ModelAliases: aliases,
+		ReasoningEffort:      &low,
+		ModelReasoningEffort: map[string]*config.ReasoningEffort{"overrides": &medium, "strips": nil},
+	}}, map[string]config.ModelRoute{"inherits": {}, "overrides": {}, "strips": {}})
+
+	for model, want := range map[string]string{"inherits": `effort="low"`, "overrides": `effort="medium"`, "strips": "effort="} {
+		if status, body := postChat(t, server, `{"model":"`+model+`","reasoning_effort":"high"}`); status != http.StatusOK || body != want {
+			t.Errorf("%s response = (%d, %s), want %s", model, status, body, want)
+		}
+	}
+}
+
 func TestLegacyConfigAcceptsAnyModelValue(t *testing.T) {
 	upstream := newModelProvider(t, nil)
 	server := newRoutedServer(t, time.Minute, []config.Provider{

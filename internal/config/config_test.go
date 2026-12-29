@@ -153,6 +153,57 @@ model_routes:
 	}
 }
 
+func TestLoadParsesModelReasoningEffort(t *testing.T) {
+	cfg := loadConfig(t, `reasoning_effort: max
+providers:
+  - name: primary
+    base_url: https://provider.example/v1
+    api_key: provider-secret
+    model_aliases: {gonka: up-gonka, glm: up-glm, gemma: up-gemma}
+    model_reasoning_effort: {glm: MEDIUM, gemma: ~}
+    priority: 10
+model_routes: {gonka: {}, glm: {}, gemma: {}}
+`)
+	efforts := cfg.Providers[0].ModelReasoningEffort
+	if effort := efforts["glm"]; effort == nil || *effort != config.ReasoningEffortMedium {
+		t.Errorf("glm effort = %v, want medium", effort)
+	}
+	if effort, ok := efforts["gemma"]; !ok || effort != nil {
+		t.Errorf("gemma effort = %v, %t; want explicit null", effort, ok)
+	}
+	if _, ok := efforts["gonka"]; ok {
+		t.Error("gonka must inherit the Provider effort")
+	}
+}
+
+func TestLoadRejectsInvalidModelReasoningEffort(t *testing.T) {
+	for _, test := range []struct{ efforts, want string }{
+		{efforts: "{gnka: low}", want: `providers[0].model_reasoning_effort names "gnka", which has no model alias`},
+		{efforts: "{gonka: extreme}", want: `providers[0].model_reasoning_effort["gonka"]: reasoning_effort must be`},
+		{efforts: "{gonka: 5}", want: `providers[0].model_reasoning_effort["gonka"]: reasoning_effort must be`},
+	} {
+		t.Run(test.efforts, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			body := `reasoning_effort: max
+providers:
+  - name: primary
+    base_url: https://provider.example/v1
+    api_key: provider-secret
+    model_alias: upstream
+    model_reasoning_effort: ` + test.efforts + `
+    priority: 10
+`
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Load(path)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Load error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsInvalidFallbacks(t *testing.T) {
 	tests := []struct {
 		name string
